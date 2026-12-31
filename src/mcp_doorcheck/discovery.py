@@ -9,6 +9,7 @@ a skip.
 from __future__ import annotations
 
 import json
+import re
 from typing import List, Optional
 from urllib.parse import urlsplit
 
@@ -33,6 +34,12 @@ def _get(client: Client, url: str) -> Response:
     return client.request("GET", target.path, [("Accept", "application/json")], target=target)
 
 
+_CHALLENGE_PARAM = re.compile(
+    r"(?P<name>[A-Za-z0-9_!#$%&'*+\-.^`|~]+)"
+    r'(?:\s*=\s*(?:"(?P<quoted>(?:\\.|[^"\\])*)"|(?P<token>[^\s,]+)))?'
+    r'|"(?:\\.|[^"\\])*"'
+)
+
 class Discovery:
     def __init__(self) -> None:
         self.resource_metadata: Optional[dict] = None
@@ -43,10 +50,22 @@ class Discovery:
     def challenge_resource(self, resp: Response) -> Optional[str]:
         """The resource-metadata URL named in a 401's WWW-Authenticate header."""
         header = resp.header("WWW-Authenticate") or ""
-        for part in header.split(","):
-            part = part.strip()
-            if part.lower().startswith("resource_metadata="):
-                return part.split("=", 1)[1].strip().strip('"')
+        for match in _CHALLENGE_PARAM.finditer(header):
+            name = match.group("name")
+            if name is None or name.lower() != "resource_metadata":
+                continue
+            if match.start() > 0 and header[match.start() - 1] not in " \t,":
+                continue
+            quoted = match.group("quoted")
+            token = match.group("token")
+            if quoted is not None:
+                value = re.sub(r"\\(.)", r"\1", quoted).strip()
+            elif token is not None:
+                value = token.strip()
+            else:
+                continue
+            if value:
+                return value
         return None
 
 

@@ -91,6 +91,14 @@ def _open_session(client: Client, path: str,
     return resp, after, sid
 
 
+def _no_answer(pid: str, title: str, resp: Response, note: str,
+               request: str) -> Finding:
+    return Finding(
+        pid, title, ERROR,
+        detail=f"No HTTP answer for {note}: {resp.error}. The check could not finish.",
+        fix="", request=request, status=None)
+
+
 def _list_tools(client: Client, path: str, headers: List[Tuple[str, str]]) -> Response:
     """Ask for the tool list, opening a session first if the server wants one.
 
@@ -102,12 +110,14 @@ def _list_tools(client: Client, path: str, headers: List[Tuple[str, str]]) -> Re
     if resp.error is not None or resp.status in (401, 403) or _let_in(resp):
         return resp
     init, after, sid = _open_session(client, path, headers)
-    if init.status in (401, 403):
+    if init.error is not None or init.status in (401, 403):
         return init
     if not _let_in(init):
         return resp
-    client.request("POST", path, after, json.dumps(
+    notif = client.request("POST", path, after, json.dumps(
         {"jsonrpc": "2.0", "method": "notifications/initialized"}).encode())
+    if notif.error is not None:
+        return notif
     resp = client.request("POST", path, after, _tools_list())
     if sid:
         client.request("DELETE", path, after)  # don't leave the session open
@@ -170,14 +180,17 @@ def probe_no_token(client: Client) -> Tuple[Finding, bool]:
 def _bad_token_probe(client: Client, pid: str, title: str, token: str, note: str, fix: str) -> Finding:
     t = client.target
     resp = _list_tools(client, t.path, _bearer(token))
+    request = _request_line("POST", t.path, note)
+    if resp.error is not None:
+        return _no_answer(pid, title, resp, note, request)
     if _let_in(resp):
         return Finding(pid, title, FAIL,
                        detail=f"The server answered a request carrying {note} (HTTP {resp.status}). "
                               "A token it never issued got through, so the auth check is failing open.",
-                       fix=fix, request=_request_line("POST", t.path, note), status=resp.status)
+                       fix=fix, request=request, status=resp.status)
     return Finding(pid, title, PASS,
                    detail=f"{note} was refused ({_refusal_detail(resp)}).",
-                   request=_request_line("POST", t.path, note), status=resp.status)
+                   request=request, status=resp.status)
 
 
 def probe_random_token(client: Client) -> Finding:
@@ -229,17 +242,20 @@ def probe_expired(client: Client, real_token: Optional[str]) -> Finding:
     token = jwt.resign_unsigned(real_token, payload_changes={"exp": past, "iat": past - 60}, keep_signature=True)
     t = client.target
     resp = _list_tools(client, t.path, _bearer(token))
+    request = _request_line("POST", t.path, "expired exp")
+    if resp.error is not None:
+        return _no_answer("TOK-EXPIRED", "Expired token", resp, "a back-dated token", request)
     # The signature is now wrong (claims changed), so a refusal here may be the
     # signature, not the clock. Report carefully.
     if _let_in(resp):
         return Finding("TOK-EXPIRED", "Expired token", FAIL,
                        detail=f"A token with exp two hours in the past was answered (HTTP {resp.status}).",
                        fix="Reject tokens whose exp is in the past.",
-                       request=_request_line("POST", t.path, "expired exp"), status=resp.status)
+                       request=request, status=resp.status)
     return Finding("TOK-EXPIRED", "Expired token", PASS,
                    detail=f"A back-dated token was refused ({_refusal_detail(resp)}). "
                           "(The edit also breaks the signature, so this overlaps TOK-FORGED.)",
-                   request=_request_line("POST", t.path, "expired exp"), status=resp.status)
+                   request=request, status=resp.status)
 
 
 def probe_wrong_audience(client: Client, real_token: Optional[str]) -> Finding:
@@ -251,17 +267,20 @@ def probe_wrong_audience(client: Client, real_token: Optional[str]) -> Finding:
                                 keep_signature=True)
     t = client.target
     resp = _list_tools(client, t.path, _bearer(token))
+    request = _request_line("POST", t.path, "aud=other")
+    if resp.error is not None:
+        return _no_answer("TOK-AUD", "Wrong-audience token", resp, "a token for another audience", request)
     if _let_in(resp):
         return Finding("TOK-AUD", "Wrong-audience token", FAIL,
                        detail=f"A token whose aud names another server was answered (HTTP {resp.status}). "
                               "Without audience binding, a token stolen from a different service works here "
                               "(confused-deputy risk).",
                        fix="Check the aud claim names this resource (RFC 8707). Reject tokens issued for others.",
-                       request=_request_line("POST", t.path, "aud=other"), status=resp.status)
+                       request=request, status=resp.status)
     return Finding("TOK-AUD", "Wrong-audience token", PASS,
                    detail=f"A token for another audience was refused ({_refusal_detail(resp)}). "
                           "(Signature also changes, so this overlaps TOK-FORGED.)",
-                   request=_request_line("POST", t.path, "aud=other"), status=resp.status)
+                   request=request, status=resp.status)
 
 
 def probe_alg_confusion(client: Client, jwks: Optional[list]) -> Finding:
@@ -272,6 +291,7 @@ def probe_alg_confusion(client: Client, jwks: Optional[list]) -> Finding:
                        detail="No RSA key found in the server's JWKS, so this does not apply.", fix="")
     now = int(time.time())
     tried = 0
+    errors: List[str] = []
     for key in jwks:
         for secret in jwt.confusion_secrets(key):
             tried += 1
@@ -281,6 +301,9 @@ def probe_alg_confusion(client: Client, jwks: Optional[list]) -> Finding:
             token = jwt.encode(header, payload, key=secret)
             t = client.target
             resp = _list_tools(client, t.path, _bearer(token))
+            if resp.error is not None:
+                errors.append(str(resp.error))
+                continue
             if _let_in(resp):
                 return Finding("TOK-ALG-CONF", "RS256/HS256 confusion", FAIL,
                                detail=f"A token signed HS256 with the server's own public key was answered "
@@ -288,6 +311,12 @@ def probe_alg_confusion(client: Client, jwks: Optional[list]) -> Finding:
                                fix="Pin the algorithm to RS256 (or whatever the issuer uses). Never let the "
                                    "token's alg header pick HMAC against a public key.",
                                request=_request_line("POST", t.path, "HS256 over public key"), status=resp.status)
+    if errors:
+        return Finding("TOK-ALG-CONF", "RS256/HS256 confusion", ERROR,
+                       detail=f"No HTTP answer for {len(errors)} of {tried} HS256-over-public-key variant(s): "
+                              f"{errors[0]}. The check could not finish.",
+                       fix="", request=_request_line("POST", client.target.path, "HS256 over public key"),
+                       status=None)
     return Finding("TOK-ALG-CONF", "RS256/HS256 confusion", PASS,
                    detail=f"Refused {tried} HS256-over-public-key variant(s).")
 
@@ -300,13 +329,25 @@ def probe_query_token(client: Client, real_token: Optional[str]) -> Finding:
     sep = "&" if "?" in t.path else "?"
     path = f"{t.path}{sep}access_token={real_token}"
     resp = _list_tools(client, path, JSON_HEADERS)
+    redacted_path = path.split("access_token=")[0] + "access_token=..."
+    request = _request_line("POST", redacted_path, "token in URL")
+    if resp.error is not None:
+        if resp.error.startswith("InvalidURL:"):
+            err = "InvalidURL: request URL contained invalid or control characters"
+        else:
+            err = (resp.error
+                   .replace(repr(path), repr(redacted_path))
+                   .replace(path, redacted_path)
+                   .replace(repr(real_token)[1:-1], "...")
+                   .replace(real_token, "..."))
+        safe = Response(resp.status, resp.headers, resp.body, error=err, elapsed=resp.elapsed)
+        return _no_answer("TOK-QUERY", "Token in the URL", safe, "a query-string token", request)
     if _let_in(resp):
         return Finding("TOK-QUERY", "Token in the URL", WARN,
                        detail=f"A token passed in the query string was accepted (HTTP {resp.status}). "
                               "URLs land in logs, history and referrers, so tokens should ride in the header only.",
                        fix="Accept the bearer token only from the Authorization header, not from the query string.",
-                       request=_request_line("POST", path.split("access_token=")[0] + "access_token=...",
-                                             "token in URL"), status=resp.status)
+                       request=request, status=resp.status)
     return Finding("TOK-QUERY", "Token in the URL", PASS,
                    detail=f"A query-string token was not accepted ({_refusal_detail(resp)}).")
 
@@ -316,15 +357,18 @@ def probe_query_token(client: Client, real_token: Optional[str]) -> Finding:
 def _path_trick(client: Client, pid: str, title: str, path: str, note: str) -> Finding:
     t = client.target
     resp = _list_tools(client, path, JSON_HEADERS)
+    request = _request_line("POST", path, note)
+    if resp.error is not None:
+        return _no_answer(pid, title, resp, note, request)
     if _let_in(resp):
         return Finding(pid, title, FAIL,
                        detail=f"An unauthenticated request to {note} was answered (HTTP {resp.status}). "
                               "A public-path check is matching too loosely and letting the MCP route through.",
                        fix="Match public paths against the normalised path only (exact `/.well-known/...`), "
                            "never a substring of the raw URL, and apply auth to the MCP route itself.",
-                       request=_request_line("POST", path, note), status=resp.status)
+                       request=request, status=resp.status)
     return Finding(pid, title, PASS, detail=f"{note} was refused ({_refusal_detail(resp)}).",
-                   request=_request_line("POST", path, note), status=resp.status)
+                   request=request, status=resp.status)
 
 
 def probe_path_tricks(client: Client) -> List[Finding]:
@@ -347,8 +391,12 @@ def probe_methods(client: Client) -> Finding:
     not the route."""
     t = client.target
     leaked = []
+    errors = []
     for method in ("GET", "PUT", "DELETE", "PATCH"):
         resp = client.request(method, t.path, JSON_HEADERS, None if method in ("GET", "DELETE") else _tools_list())
+        if resp.error is not None:
+            errors.append(f"{method} ({resp.error})")
+            continue
         if _let_in(resp):
             leaked.append(f"{method} (HTTP {resp.status})")
     if leaked:
@@ -358,6 +406,10 @@ def probe_methods(client: Client) -> Finding:
                        fix="Apply the auth check to the route for every method, and return 405 for ones you "
                            "do not support.",
                        request=_request_line("GET/PUT/...", t.path, "no token"))
+    if errors:
+        return Finding("METHOD-BYPASS", "Other HTTP methods skip auth", ERROR,
+                       detail="No HTTP answer for: " + ", ".join(errors) + ". The check could not finish.",
+                       fix="", request=_request_line("GET/PUT/...", t.path, "no token"), status=None)
     return Finding("METHOD-BYPASS", "Other HTTP methods skip auth", PASS,
                    detail="GET, PUT, DELETE and PATCH were all refused without a token.")
 
@@ -366,18 +418,24 @@ def probe_session_replay(client: Client) -> Finding:
     """Open a session with no token; if the server hands back an Mcp-Session-Id
     and then honours it without a token, the session is a second way in."""
     t = client.target
-    _, after, sid = _open_session(client, t.path, JSON_HEADERS)
+    init, after, sid = _open_session(client, t.path, JSON_HEADERS)
+    if init.error is not None:
+        return _no_answer("SESS-REPLAY", "Session id without a token", init,
+                          "unauthenticated initialize", _request_line("POST", t.path, "initialize, no token"))
     if not sid:
         return Finding("SESS-REPLAY", "Session id without a token", SKIP,
                        detail="The server issued no Mcp-Session-Id to an unauthenticated initialize, "
                               "so there is no session to replay.")
     resp = client.request("POST", t.path, after, _tools_list())
+    request = _request_line("POST", t.path, "session id, no token")
+    if resp.error is not None:
+        return _no_answer("SESS-REPLAY", "Session id without a token", resp, "session replay", request)
     if _let_in(resp):
         return Finding("SESS-REPLAY", "Session id without a token", FAIL,
                        detail=f"An unauthenticated initialize returned a session id, and reusing it (still with "
                               f"no token) was answered (HTTP {resp.status}). The session stands in for auth.",
                        fix="Require the bearer token on every request, including ones carrying a session id. "
                            "Do not create a session for an unauthenticated initialize.",
-                       request=_request_line("POST", t.path, "session id, no token"), status=resp.status)
+                       request=request, status=resp.status)
     return Finding("SESS-REPLAY", "Session id without a token", PASS,
                    detail=f"Reusing the session id without a token was refused ({_refusal_detail(resp)}).")
